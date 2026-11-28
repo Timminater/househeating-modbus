@@ -48,7 +48,6 @@ class PriceManager:
         self.lock = asyncio.Lock()
         self.cancel = None
         self.idle_since = None
-        self.no_demand_since = None
         self.pump_idle_since = None
         self.pump_retry_at = 0
         self.next_history_sample = 0
@@ -77,7 +76,6 @@ class PriceManager:
                     self.recovery_plan = restored
             if self.automatic and self.saved.get("authorization") != self.config["authorization"]:
                 self.saved.pop("manual", None)
-                self.saved.pop("pending", None)
                 self.saved.pop("expected_power", None)
                 self.saved.pop("water_restore_pending", None)
                 self.plan = self.recovery_plan = None
@@ -119,10 +117,19 @@ class PriceManager:
         async with self.lock:
             if self.automatic:
                 try:
+                    if self.saved.get("pending"):
+                        await self.coordinator.async_refresh()
+                        if self.coordinator.last_update_success:
+                            raw = self.coordinator.device.snapshot.raw
+                            if raw.get(0x304) in HEATING_MODES and raw.get(0x305) in (0, 1):
+                                await self.recover_power(raw[0x305])
+                    elif self.saved.get("paused"):
+                        await self.power(True, require_pause=True)
+                except (HomeAssistantError, OSError):
+                    _LOGGER.warning("Price control could not release its power override", exc_info=True)
+                try:
                     await self.restore_room()
                     await self.adjust_water(restore=True)
-                    if self.saved.get("paused") and self.demand() is True:
-                        await self.power(True, require_pause=True)
                 except (HomeAssistantError, OSError):
                     _LOGGER.warning("Price control could not restore its temporary settings", exc_info=True)
 
@@ -299,7 +306,7 @@ class PriceManager:
             return ()
         return rows if any(row.start <= now < row.end for row in rows) else ()
 
-    async def pump(self, now):
+    async def pump(self, now, *, allow_stop):
         cfg = self.config
         start = cfg.get("pump_start")
         feedback = cfg.get("pump_feedback") or start
@@ -309,7 +316,7 @@ class PriceManager:
         if key := cfg.get("floor_pump"):
             requests.append(self.demand_for(key))
         required = True in requests
-        if required or None in requests:
+        if required or None in requests or not allow_stop:
             self.pump_idle_since = None
         elif self.pump_idle_since is None:
             self.pump_idle_since = now
@@ -475,10 +482,10 @@ class PriceManager:
                 raw.get(0x304) not in HEATING_MODES
                 or raw.get(0x305) != int(not enabled)
                 or (not enabled and not self.idle(snapshot))
-                or (enabled and self.demand() is not True)
+                or (enabled and not require_pause and self.demand() is not True)
                 or (require_pause and not previous_pause)
                 or (price_pause and not self.can_pause(time()))
-                or (not enabled and not price_pause and self.demand() is not False)
+                or (not enabled and not price_pause)
             ):
                 return []
             sent = True
@@ -497,9 +504,20 @@ class PriceManager:
                 self.status = "command_unconfirmed"
                 return
             self.saved["expected_power"] = observed
-            self.saved["paused"] = price_pause and not enabled
+            self.saved["paused"] = not enabled
         self.saved.pop("pending", None)
         await self.save()
+
+    async def recover_power(self, actual):
+        """Resolve an uncertain command from readback and release any pause it caused."""
+        pending = self.saved.pop("pending")
+        self.saved["expected_power"] = actual
+        # Older versions also issued OFF outside price blocks. An OFF we may
+        # have caused still needs undoing, even without a live demand signal.
+        self.saved["paused"] = actual == 0 and (pending["target"] == 0 or self.saved.get("paused", False))
+        await self.save()
+        if self.saved["paused"]:
+            await self.power(True, require_pause=True)
 
     def covered_peak(self, now):
         if not self.plan or not self.plan.pause.start <= now < self.plan.pause.end:
@@ -560,7 +578,7 @@ class PriceManager:
             self.coordinator.async_update_listeners()
 
     async def update(self, now):
-        if self.automatic and (self.saved.get("blocked") or self.saved.get("pending")):
+        if self.automatic and self.saved.get("blocked"):
             self.price_checked_at = self.visible_plan = None
             await self.restore_room()
             await self.adjust_water(restore=True)
@@ -617,11 +635,6 @@ class PriceManager:
         if not self.automatic:
             return
 
-        try:
-            await self.pump(now)
-        except HomeAssistantError:
-            self.status = "pump_unavailable"
-            _LOGGER.debug("Secondary pump command failed", exc_info=True)
         snapshot = self.coordinator.device.snapshot
         raw = snapshot.raw
         valid = (
@@ -629,10 +642,16 @@ class PriceManager:
             and self.coordinator.device.control_ready
             and 0 <= now - snapshot.timestamp <= max(60, 3 * self.coordinator.update_interval.total_seconds())
         )
+        pending = self.saved.get("pending")
+        try:
+            await self.pump(now, allow_stop=valid and raw.get(0x304) in HEATING_MODES and not pending)
+        except HomeAssistantError:
+            self.status = "pump_unavailable"
+            _LOGGER.debug("Secondary pump command failed", exc_info=True)
         if not valid or raw.get(0x304) not in HEATING_MODES:
             self.idle_since = None
             await self.restore_room()
-            self.status = "control_unavailable"
+            self.status = "command_unconfirmed" if pending else "control_unavailable"
             return
         if self.idle(snapshot):
             if self.idle_since is None:
@@ -642,6 +661,14 @@ class PriceManager:
 
         actual = raw.get(0x305)
         if actual not in (0, 1):
+            return
+        if pending:
+            if self.plan:
+                self.saved["pause_lock_until"] = max(self.saved.get("pause_lock_until", 0), self.plan.pause.end)
+            await self.recover_power(actual)
+            await self.restore_room()
+            await self.adjust_water(restore=True)
+            self.status = "command_unconfirmed"
             return
         expected = self.saved.get("expected_power")
         if self.saved.get("manual") or (expected is not None and expected != actual):
@@ -655,6 +682,11 @@ class PriceManager:
         if expected is None:
             self.saved["expected_power"] = actual
             await self.save()
+        if actual == 0 and self.saved.get("paused") and phase != "pause":
+            await self.power(True, require_pause=True)
+            if self.saved.get("pending"):
+                return
+            actual = self.coordinator.device.snapshot.raw.get(0x305)
         if phase == "preheat":
             await self.warm_room(now)
         elif phase == "holding_temperature":
@@ -666,14 +698,8 @@ class PriceManager:
             await self.restore_room()
         await self.adjust_water(restore=phase != "preheat")
 
-        demand = self.demand()
-        if demand is False:
-            if self.no_demand_since is None:
-                self.no_demand_since = now
-        else:
-            self.no_demand_since = None
         confirmed_idle = self.idle_since is not None and now - self.idle_since >= 60
-        if phase == "pause":
+        if phase == "pause" and self.can_pause(now):
             if actual == 1 and confirmed_idle:
                 await self.power(False, price_pause=True)
             elif actual == 1:
@@ -686,10 +712,8 @@ class PriceManager:
         ):
             self.saved["pause_lock_until"] = self.plan.pause.end
             await self.save()
-        if demand is True and actual == 0:
+        if self.demand() is True and actual == 0 and not self.saved.get("paused"):
             await self.power(True)
-        elif actual == 1 and confirmed_idle and self.no_demand_since is not None and now - self.no_demand_since >= 900:
-            await self.power(False)
 
     def block_active(self, block):
         now = self.price_checked_at

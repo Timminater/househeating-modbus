@@ -1,6 +1,6 @@
 """Tariff parsing and price control against the HA runtime and a simulated device."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from time import time
 from types import MappingProxyType
@@ -276,6 +276,59 @@ async def test_lost_tariff_resumes_and_manual_toggle_yields_control(tmp_path):
     await manager.update(time())
     assert manager.status == "manual_override"
     assert unit.writes == [(0x305, 0), (0x305, 1), (0x305, 0)]
+
+
+@pytest.mark.asyncio
+async def test_no_heat_demand_outside_price_pause_leaves_heat_pump_enabled(tmp_path):
+    manager, unit = await runtime(tmp_path)
+    manager.plan = None
+    manager.hass.states.async_set(DEMAND, "off")
+    now = time()
+    await manager.update(now)
+    later = now + 16 * 60
+    device = manager.coordinator.device
+    device.snapshot = replace(device.snapshot, timestamp=later)
+    await manager.update(later)
+    assert unit.data[0x305] == 1
+    assert not unit.writes
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_price_stop_recovers_and_starts_secondary_pump(tmp_path):
+    manager, unit = await runtime(
+        tmp_path, buffer=True, pump_start="button.start", pump_stop="button.stop", pump_feedback="sensor.speed"
+    )
+    manager.hass.states.async_set(DEMAND, "off")
+    manager.hass.states.async_set("sensor.speed", "0")
+    unit.ack_error = True
+    await manager.update(time())
+    assert unit.data[0x305] == 0
+    assert manager.status == "command_unconfirmed"
+    assert manager.saved["pending"]["target"] == 0
+    unit.ack_error = False
+    manager.hass.states.async_set(DEMAND, "on")
+    await manager.update(time())
+    assert unit.writes == [(0x305, 0), (0x305, 1)]
+    assert "pending" not in manager.saved
+    manager.call.assert_awaited_once_with("button", "press", "button.start")
+    await manager.update(time())
+    assert unit.data[0x305] == 1
+    assert len(unit.writes) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uncertain", [False, True])
+async def test_cancelled_pause_restores_owned_power_even_without_demand(tmp_path, uncertain):
+    manager, unit = await runtime(tmp_path)
+    manager.hass.states.async_set(DEMAND, "unavailable")
+    unit.ack_error = uncertain
+    await manager.update(time())
+    assert unit.data[0x305] == 0
+    unit.ack_error = False
+    manager.hass.states.async_set(TARIFF, "unavailable")
+    await manager.update(time())
+    assert unit.writes == [(0x305, 0), (0x305, 1)]
+    assert not manager.saved["paused"]
 
 
 @pytest.mark.asyncio

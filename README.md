@@ -14,6 +14,7 @@ energiemonitoring en optionele sturing op buitentemperatuur, zonnestroom en dyna
 
 ## Releaseoverzicht
 
+- **v0.12.6** · Voorkomt uitschakelen buiten een prijspauze en herstelt de vrijgave na een onbevestigd stopcommando.
 - **v0.12.5** · Instelbare voorverwarmduur en maximaal één uur tussen voorverwarmen en prijspauze.
 - **v0.12.4** · Herstelt de bevestiging en verduidelijkt meldingen bij automatische prijssturing.
 - **v0.12.3** · Apart prijssturingsapparaat met historie en advies over meerverbruik, plus herstel van het instellingenformulier.

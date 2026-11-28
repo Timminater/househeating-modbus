@@ -1,5 +1,10 @@
 # Wijzigingen
 
+## 0.12.6 — 28 november 2026
+
+- Schakelt de warmtepomp alleen uit tijdens een bewaakte prijspauze en herstelt de vrijgave daarna, ook als er geen actuele warmtevraag is.
+- Draait een onbevestigde uitschakeling terug zodra betrouwbare Modbus-uitlezing weer mogelijk is en houdt de start van de afgiftepomp bij warmtevraag beschikbaar.
+
 ## 0.12.5 — 27 november 2026
 
 - Laat je de voorverwarmduur instellen op minstens de volledige pauzeduur, 75% of 50% daarvan.

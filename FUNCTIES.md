@@ -92,6 +92,13 @@ een warmtevraagbron, een kamerthermostaat voor comfortbewaking en bevestiging
 van de overdracht. Draag bestaande automatische aan-uitbediening van de
 warmtepomp over voordat je automatisch bedrijf inschakelt.
 
+De prijssturing schakelt de warmtepomp alleen uit tijdens een bewaakte
+prijspauze. Buiten die pauze kan de warmtepomp zelf stoppen en starten via
+de normale temperatuurregeling. Als de prijssturing de warmtepomp heeft
+uitgeschakeld, geeft ze die na de pauze ook bij ontbrekende warmtevraag
+weer vrij. Bij een onbevestigd aan-uitcommando gebruikt ze de eerstvolgende
+betrouwbare Modbus-uitlezing om een eventuele uitschakeling terug te draaien.
+
 - **Prijsbron.** Kies de uur- of kwartierprijssensor van Zonneplan. De
   integratie leest automatisch het all-in tarief en toont het huidige blok
   ter controle. Geef in de eerste stap aan of je een buffervat hebt. De
